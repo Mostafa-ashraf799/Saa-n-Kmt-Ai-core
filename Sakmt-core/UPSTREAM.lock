@@ -1,5 +1,0 @@
-# Pinned upstream snapshots vendored under engines/ (tracked files only, unmodified).
-# Both are Apache-2.0. Their LICENSE / NOTICE / THIRD_PARTY_NOTICES files are kept as shipped.
-kimi-k3-in-c  https://github.com/FareedKhan-dev/kimi-k3-in-c  b26ee8231bfa4390545ef2aec3576fd834b92ba7  (Nov 16 2026)
-colibri       https://github.com/JustVugg/colibri              e479104ae01bdc40ce81e675299b1d230891b321  (Nov 22 2026)
-# Omitted on purpose: engines/kimi-k3-in-c/docs/kimi-k3-tech-report.pdf (property of its authors, not Apache-2.0).
