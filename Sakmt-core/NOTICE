@@ -1,0 +1,39 @@
+Sakmt core
+Copyright 2026 Mostafa Ashraf Mostafa Eldoushy (مصطفى اشرف مصطفي الدعوشي) and KmtAa
+
+ORIGINAL WORK, licensed under the GNU General Public License, version 3 only
+(SPDX: GPL-3.0-only; full text in LICENSE and LICENSES/GPL-3.0-only.txt). Each file carries
+an SPDX header:
+  core/  backends/  tests/  tools/  sakmt.mk  Makefile  README.md
+
+THIRD-PARTY COMPONENTS, licensed under the Apache License, version 2.0 (LICENSES/Apache-2.0.txt)
+Vendored under engines/ from the pinned commits in UPSTREAM.lock. Each keeps its own LICENSE,
+NOTICE and THIRD_PARTY_NOTICES files exactly as shipped and remains under its original license
+and copyright. They are NOT relicensed: the GPL applies to the original work above and to the
+combined work as a whole, as Apache-2.0 permits (Apache-2.0 code may be combined into a
+GPL-3.0 work; the reverse is not possible).
+
+  engines/kimi-k3-in-c   Copyright 2026 the kimi-k3-in-c authors
+                         https://github.com/FareedKhan-dev/kimi-k3-in-c
+  engines/colibri        Copyright 2026 Vincenzo Fornaro
+                         https://github.com/JustVugg/colibri
+
+CHANGES TO THE VENDORED SNAPSHOTS (Apache-2.0 section 4)
+  No source code file under engines/ was modified. The only modification is to documentation
+  images: every .png under engines/ (145 files) was losslessly recompressed with oxipng
+  (level 4, non-critical metadata chunks stripped) to reduce the package size; the pixels are
+  identical to the originals (verified byte-for-byte on the decoded RGBA data). Otherwise the
+  distribution differs from upstream only by omission:
+    - git history (a snapshot of tracked files at the pinned commit);
+    - engines/kimi-k3-in-c/tests/fixtures/  (small synthetic test models; fetch them with
+      tools/fetch-upstream-tests.sh);
+    - engines/colibri/c/*_tiny/ and qwen36_tiny_bad/  (config and reference files of synthetic
+      test models; colibri regenerates them with its own `make kimi-k3-tiny-generate` and
+      similar targets);
+    - engines/kimi-k3-in-c/docs/kimi-k3-tech-report.pdf  (its NOTICE says it remains the
+      property of its authors and is not covered by any of the licenses above).
+
+MODEL WEIGHTS
+  No model weights are included. Every model is released under its own license (for example
+  Kimi K3 by Moonshot AI). Obtain weights from the official distribution and comply with it;
+  nothing here grants any rights to them.
