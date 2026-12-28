@@ -20,8 +20,10 @@ int sk_backend_count(void) { return g_n; }
 
 /* ترتيب التسجيل = ترتيب الأولوية: أول backend ينجح probe بتاعه يتختار */
 const sk_backend *sk_select_backend(sk_hw_info *hw) {
+    const char *force = getenv("SAKMT_BACKEND");
     for (int i = 0; i < g_n; i++) {
         sk_hw_info tmp;
+        if (force && *force && strcmp(force, g_backends[i]->name)) continue;
         memset(&tmp, 0, sizeof tmp);
         if (g_backends[i]->probe && g_backends[i]->probe(&tmp) == 0) {
             if (hw) *hw = tmp;

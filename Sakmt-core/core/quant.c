@@ -159,3 +159,38 @@ int sk_dequant_row(sk_dtype dt, const void *src, float *dst, int64_t n) {
     for (int64_t i = 0; i < n / (int64_t)be; i++) deq_block(dt, p + (size_t)i * bb, dst + (size_t)i * be);
     return 0;
 }
+
+
+/* f32 -> f16 بأقرب زوجي (زي ggml) */
+uint16_t sk_f32_to_f16(float f) {
+    uint32_t x; memcpy(&x, &f, 4);
+    uint32_t sign = (x >> 16) & 0x8000u, e = (x >> 23) & 0xFF, man = x & 0x7FFFFFu;
+    if (e == 0xFF) return (uint16_t)(sign | 0x7C00u | (man ? 0x200u : 0));
+    int ne = (int)e - 127 + 15;
+    if (ne >= 31) return (uint16_t)(sign | 0x7C00u);
+    if (ne <= 0) {
+        if (ne < -10) return (uint16_t)sign;
+        man |= 0x800000u;
+        int sh = 14 - ne;
+        uint32_t r = man >> sh, rem = man & ((1u << sh) - 1), half = 1u << (sh - 1);
+        if (rem > half || (rem == half && (r & 1))) r++;
+        return (uint16_t)(sign | r);
+    }
+    uint32_t r = ((uint32_t)ne << 10) | (man >> 13), rem = man & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (r & 1))) r++;
+    return (uint16_t)(sign | r);
+}
+
+/* Q8_0 (ggml): n مضاعف 32؛ scale = amax/127 كـ f16، والقيم = round(x/scale) */
+void sk_quant_q8_0(const float *x, void *dst, int64_t n) {
+    unsigned char *o = (unsigned char *)dst;
+    for (int64_t b = 0; b < n / 32; b++, o += 34) {
+        const float *xb = x + b * 32;
+        float amax = 0.0f;
+        for (int i = 0; i < 32; i++) { float a = fabsf(xb[i]); if (a > amax) amax = a; }
+        float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+        uint16_t h = sk_f32_to_f16(d);
+        memcpy(o, &h, 2);
+        for (int i = 0; i < 32; i++) o[2 + i] = (unsigned char)(signed char)roundf(xb[i] * id);
+    }
+}

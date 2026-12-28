@@ -22,6 +22,12 @@ void   sk_q4_quantize(const float *src, int64_t rows, int64_t cols,
                       unsigned char *dst);
 
 void sk_register_cpu_ref(void);
+const sk_backend *sk_cpu_ref_backend(void);
+/* backend OpenCL (GPU / iGPU / accelerator) — بيتحمّل libOpenCL بـ dlopen؛ سجّله قبل cpu_ref ليتاخد أولاً لو فيه جهاز.
+ * SAKMT_BACKEND=cpu-ref|opencl بيجبر اختيار بعينه. */
+void sk_register_opencl(void);
+/* backend Vulkan (compute shader، libvulkan بـ dlopen) — SAKMT_BACKEND=vulkan بيجبره؛ SAKMT_VK_ALLOW_CPU=1 بيسمح بأجهزة CPU (lavapipe). */
+void sk_register_vulkan(void);
 /* عدد threads الـ matmul في backend الـ CPU (0 = تلقائي: SAKMT_THREADS أو عدد الأنوية) */
 void sk_cpu_set_threads(int n);
 #endif

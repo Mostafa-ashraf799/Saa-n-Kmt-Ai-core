@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright 2026 Mostafa Ashraf Mostafa Eldoushy / KmtAa
+//
+// compute shader لـ backend الـ Vulkan: نفس خوارزمية kernel الـ OpenCL (invocation لكل صف، بيفك كل block مرة
+// ويحسب الـ batch كله). الأوزان SSBO من uint وبنقرا منها بايتات.
+// البناء:  tools/gen_vk_spv.sh   (محتاج glslangValidator؛ الناتج backends/vk_spv.h بيتشحن جاهز)
+#version 450
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer W { uint w[]; };
+layout(std430, binding = 1) readonly buffer X { float x[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform P { uint rows, cols, batch, dt, be, bb, rowbytes; } p;
+
+int b8(uint i) { return int((w[i >> 2] >> ((i & 3u) * 8u)) & 255u); }
+int s8(uint i) { int v = b8(i); return v >= 128 ? v - 256 : v; }
+float rdh(uint o) { return unpackHalf2x16(uint(b8(o) | (b8(o + 1u) << 8))).x; }
+uint rdu32(uint o) { return uint(b8(o)) | (uint(b8(o + 1u)) << 8) | (uint(b8(o + 2u)) << 16) | (uint(b8(o + 3u)) << 24); }
+
+void smk(int j, uint q, out int d, out int m) {
+  if (j < 4) { d = b8(q + uint(j)) & 63; m = b8(q + uint(j) + 4u) & 63; }
+  else { d = (b8(q + uint(j) + 4u) & 15) | ((b8(q + uint(j) - 4u) >> 6) << 4); m = (b8(q + uint(j) + 4u) >> 4) | ((b8(q + uint(j)) >> 6) << 4); }
+}
+
+// dt: 0 Q4_0, 1 Q4_1, 2 Q5_0, 3 Q5_1, 4 Q8_0, 5 Q4_K, 6 Q5_K, 7 Q6_K
+void deq(int dt, uint b, out float y[256]) {
+  if (dt == 0) {
+    float d = rdh(b); uint qs = b + 2u;
+    for (int j = 0; j < 16; j++) { int q = b8(qs + uint(j)); y[j] = float((q & 15) - 8) * d; y[j + 16] = float((q >> 4) - 8) * d; }
+  } else if (dt == 1) {
+    float d = rdh(b), m = rdh(b + 2u); uint qs = b + 4u;
+    for (int j = 0; j < 16; j++) { int q = b8(qs + uint(j)); y[j] = float(q & 15) * d + m; y[j + 16] = float(q >> 4) * d + m; }
+  } else if (dt == 2) {
+    float d = rdh(b); uint qh = rdu32(b + 2u); uint qs = b + 6u;
+    for (int j = 0; j < 16; j++) {
+      int q = b8(qs + uint(j));
+      int x0 = (q & 15) | (int((qh >> uint(j)) & 1u) << 4), x1 = (q >> 4) | (int((qh >> uint(j + 16)) & 1u) << 4);
+      y[j] = float(x0 - 16) * d; y[j + 16] = float(x1 - 16) * d;
+    }
+  } else if (dt == 3) {
+    float d = rdh(b), m = rdh(b + 2u); uint qh = rdu32(b + 4u); uint qs = b + 8u;
+    for (int j = 0; j < 16; j++) {
+      int q = b8(qs + uint(j));
+      int x0 = (q & 15) | (int((qh >> uint(j)) & 1u) << 4), x1 = (q >> 4) | (int((qh >> uint(j + 16)) & 1u) << 4);
+      y[j] = float(x0) * d + m; y[j + 16] = float(x1) * d + m;
+    }
+  } else if (dt == 4) {
+    float d = rdh(b);
+    for (int j = 0; j < 32; j++) y[j] = float(s8(b + 2u + uint(j))) * d;
+  } else if (dt == 5) {
+    float d = rdh(b), dmin = rdh(b + 2u); uint sc = b + 4u, q = b + 16u; int is = 0;
+    for (int j = 0; j < 256; j += 64) {
+      int s1, m1, s2, m2; smk(is, sc, s1, m1); smk(is + 1, sc, s2, m2);
+      float d1 = d * float(s1), mm1 = dmin * float(m1), d2 = d * float(s2), mm2 = dmin * float(m2);
+      for (int l = 0; l < 32; l++) { int qq = b8(q + uint(l)); y[j + l] = d1 * float(qq & 15) - mm1; y[j + 32 + l] = d2 * float(qq >> 4) - mm2; }
+      q += 32u; is += 2;
+    }
+  } else if (dt == 6) {
+    float d = rdh(b), dmin = rdh(b + 2u); uint sc = b + 4u, qh = b + 16u, ql = b + 48u; int is = 0; int u1 = 1, u2 = 2;
+    for (int j = 0; j < 256; j += 64) {
+      int s1, m1, s2, m2; smk(is, sc, s1, m1); smk(is + 1, sc, s2, m2);
+      float d1 = d * float(s1), mm1 = dmin * float(m1), d2 = d * float(s2), mm2 = dmin * float(m2);
+      for (int l = 0; l < 32; l++) {
+        int lo = b8(ql + uint(l)), hi = b8(qh + uint(l));
+        y[j + l] = d1 * float((lo & 15) + ((hi & u1) != 0 ? 16 : 0)) - mm1;
+        y[j + 32 + l] = d2 * float((lo >> 4) + ((hi & u2) != 0 ? 16 : 0)) - mm2;
+      }
+      ql += 32u; is += 2; u1 <<= 2; u2 <<= 2;
+    }
+  } else {
+    uint ql = b, qh = b + 128u, sc = b + 192u; float d = rdh(b + 208u);
+    for (int n = 0; n < 256; n += 128) {
+      for (int l = 0; l < 32; l++) {
+        int is = l / 16, h = b8(qh + uint(l)), a = b8(ql + uint(l)), c = b8(ql + uint(l) + 32u);
+        int q1 = ((a & 15) | (((h >> 0) & 3) << 4)) - 32, q2 = ((c & 15) | (((h >> 2) & 3) << 4)) - 32;
+        int q3 = ((a >> 4) | (((h >> 4) & 3) << 4)) - 32, q4 = ((c >> 4) | (((h >> 6) & 3) << 4)) - 32;
+        y[n + l] = d * float(s8(sc + uint(is))) * float(q1); y[n + l + 32] = d * float(s8(sc + uint(is + 2))) * float(q2);
+        y[n + l + 64] = d * float(s8(sc + uint(is + 4))) * float(q3); y[n + l + 96] = d * float(s8(sc + uint(is + 6))) * float(q4);
+      }
+      ql += 64u; qh += 32u; sc += 8u;
+    }
+  }
+}
+
+void main() {
+  uint r = gl_GlobalInvocationID.x;
+  if (r >= p.rows) return;
+  uint row = r * p.rowbytes;
+  float acc[32];
+  for (int b = 0; b < 32; b++) acc[b] = 0.0;
+  if (p.dt >= 8u) {
+    for (uint c = 0u; c < p.cols; c++) {
+      float v;
+      if (p.dt == 8u) v = uintBitsToFloat(rdu32(row + 4u * c));
+      else if (p.dt == 9u) v = unpackHalf2x16(uint(b8(row + 2u * c) | (b8(row + 2u * c + 1u) << 8))).x;
+      else v = uintBitsToFloat(uint(b8(row + 2u * c) | (b8(row + 2u * c + 1u) << 8)) << 16);
+      for (uint b = 0u; b < p.batch; b++) acc[b] += v * x[b * p.cols + c];
+    }
+  } else {
+    float yb[256];
+    uint nblk = p.cols / p.be;
+    for (uint k = 0u; k < nblk; k++) {
+      deq(int(p.dt), row + k * p.bb, yb);
+      for (uint b = 0u; b < p.batch; b++) {
+        float s = 0.0; uint xo = b * p.cols + k * p.be;
+        for (uint i = 0u; i < p.be; i++) s += yb[i] * x[xo + i];
+        acc[b] += s;
+      }
+    }
+  }
+  for (uint b = 0u; b < p.batch; b++) y[b * p.rows + r] = acc[b];
+}

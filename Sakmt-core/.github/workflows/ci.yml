@@ -5,7 +5,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: pip install gguf numpy sentencepiece
+      - run: pip install gguf numpy sentencepiece tokenizers
+      - run: sudo apt-get update && sudo apt-get install -y pocl-opencl-icd   # جهاز OpenCL على CPU لاختبارات الـ backend
       - run: make -f sakmt.mk sk-asan
       - run: make -f sakmt.mk sk-test
       - run: make -f sakmt.mk sk-test-avx2
@@ -13,5 +14,5 @@ jobs:
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
-      - run: pip install gguf numpy sentencepiece
+      - run: pip install gguf numpy sentencepiece tokenizers
       - run: make -f sakmt.mk sk-test

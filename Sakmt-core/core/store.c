@@ -3,6 +3,7 @@
 #include "store.h"
 #include "gguf.h"
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +24,7 @@ typedef struct {
     sk_dtype dt;             /* نوع البيانات في الرامات */
     uint64_t mem;            /* حجمها في الرامات بالبايت */
     void    *data;
+    int      mapped;         /* data بتشاور جوه الـ mmap (مش malloc) */
     int      tier;
     uint64_t last_use;
     uint32_t hits;
@@ -31,6 +33,7 @@ typedef struct {
 struct sk_store {
     char err[160];
     int fd;
+    unsigned char *map; size_t map_len;   /* mmap للملف كله (قراءة بس) أو NULL */
     uint64_t base;
     sk_entry *e;
     int n, cap;
@@ -220,8 +223,25 @@ static void emit(sk_store *s, sk_ev_kind k, const sk_entry *e) {
     s->cfg.trace(&ev, s->cfg.trace_user);
 }
 
+/* inner page range of [p, p+n) — بس الصفحات الكاملة اللي جواه (مايلمسش جيران الـ tensor) */
+static int page_range(const void *p, size_t n, void **a, size_t *len) {
+    uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE), lo = ((uintptr_t)p + pg - 1) & ~(pg - 1), hi = ((uintptr_t)p + n) & ~(pg - 1);
+    if (hi <= lo) return 0;
+    *a = (void *)lo; *len = hi - lo;
+    return 1;
+}
+
 static int load_entry(sk_store *s, sk_entry *e) {
     size_t nb = entry_bytes(e);
+    if (s->map && (e->fdt == FD_RAW || (e->fdt == FD_F32 && ((s->base + e->off) & 3) == 0)) &&
+        s->base + e->off + e->nbytes <= s->map_len) {
+        /* بدون نسخ: الـ OS هو اللي بيجيب الصفحات من الملف وقت الاستخدام */
+        e->data = s->map + s->base + e->off; e->mapped = 1;
+        void *a; size_t l;
+        if (page_range(e->data, (size_t)e->nbytes, &a, &l)) madvise(a, l, MADV_WILLNEED);
+        s->st.bytes_read += e->nbytes;
+        return 0;
+    }
     void *outv = malloc(nb ? nb : 1);
     float *out = (float *)outv;
     if (!out) return -1;
@@ -252,7 +272,17 @@ static void evict_to_budget(sk_store *s, const sk_entry *keep) {
             if (!v || c->last_use < v->last_use) v = c;
         }
         if (!v) break;
-        free(v->data); v->data = NULL;
+        if (s->cfg.backend && s->cfg.backend->evict) {      /* الـ backend يحرر أي نسخة على الجهاز لنفس المؤشر قبل ما يتحرر */
+            sk_tensor t; memset(&t, 0, sizeof t);
+            t.data = v->data; t.tier = SK_TIER_RAM; t.dtype = v->dt; t.nbytes = (size_t)v->nbytes;
+            s->cfg.backend->evict(&t);
+        }
+        if (v->mapped) {                        /* نرجّع الصفحات للـ OS؛ المؤشر يفضل صالح (بيتحمّل تاني لو اتلمس) */
+            void *a; size_t l;
+            if (page_range(v->data, (size_t)v->nbytes, &a, &l)) madvise(a, l, MADV_DONTNEED);
+            v->mapped = 0;
+        } else free(v->data);
+        v->data = NULL;
         s->ram_used -= entry_bytes(v);
         v->tier = SK_TIER_DISK; v->hits = 0;
         s->st.evictions++;
@@ -329,38 +359,113 @@ static int ggml_to_dt(int id, sk_dtype *o) {
 
 /* بيحوّل جدول tensors بتاع GGUF لـ entries. أنواع مش مدعومة بتتعلّم FD_BAD
  * (الفتح بينجح، والـ get لهذا الـ tensor بس هو اللي بيفشل). */
+/* tensor خبراء مكدّس (ffn_*_exps.weight بـ 3 أبعاد) بيتقسم لـ E entries اسمها "<name>#<e>" (كل واحد 2D)،
+ * علشان كل خبير يتحمّل ويتخلّى لوحده تحت ميزانية الرامات (والـ mmap بيلمس صفحاته بس). */
+static int is_stacked_experts(const sk_gguf_tensor *gt) {
+    size_t n = strlen(gt->name);
+    if (gt->ndim != 3 || gt->dims[2] <= 0 || gt->dims[2] > 4096) return 0;
+    /* خبراء مكدّسين، أو attn_k_b / attn_v_b (deepseek MLA: مصفوفة لكل head) */
+    return (n > 12 && !strcmp(gt->name + n - 12, "_exps.weight")) ||
+           (n > 16 && (!strcmp(gt->name + n - 16, ".attn_k_b.weight") || !strcmp(gt->name + n - 16, ".attn_v_b.weight")));
+}
+
+/* phi3: attn_qkv.weight مدموج (q ثم k ثم v) وffn_up.weight بيشيل gate+up (النص الأول gate = بيتطبق عليه SiLU).
+ * بنقسمهم لـ entries افتراضية (شرايح صفوف متصلة في الملف، من غير نسخ): attn_q/attn_k/attn_v وffn_gate/ffn_up. */
+static int split_parts(const sk_store *s, const sk_gguf_tensor *gt, char names[3][SK_NAME_MAX], int64_t rows[3]) {
+    const char *arch = sk_store_meta_str(s, "general.architecture");
+    int l, n = 0;
+    char tail[32];
+    if (!arch || strcmp(arch, "phi3") || gt->ndim != 2) return 0;
+    if (sscanf(gt->name, "blk.%d.%31s", &l, tail) != 2 || l < 0) return 0;
+    int64_t R = gt->dims[1];
+    if (!strcmp(tail, "attn_qkv.weight")) {
+        uint64_t nh, nkv, dim, hd, u;
+        if (sk_store_meta_u64(s, "phi3.attention.head_count", &nh) || nh == 0) return 0;
+        if (sk_store_meta_u64(s, "phi3.attention.head_count_kv", &nkv)) nkv = nh;
+        if (sk_store_meta_u64(s, "phi3.embedding_length", &dim)) return 0;
+        hd = dim / nh;
+        if (!sk_store_meta_u64(s, "phi3.attention.key_length", &u) && u) hd = u;
+        if (nkv == 0 || nh > 4096 || nkv > 4096 || hd > 4096 || R != (int64_t)((nh + 2 * nkv) * hd)) return 0;
+        const char *nm[3] = {"attn_q", "attn_k", "attn_v"};
+        int64_t rr[3] = {(int64_t)(nh * hd), (int64_t)(nkv * hd), (int64_t)(nkv * hd)};
+        for (n = 0; n < 3; n++) { snprintf(names[n], SK_NAME_MAX, "blk.%d.%s.weight", l, nm[n]); rows[n] = rr[n]; }
+        return 3;
+    }
+    if (!strcmp(tail, "ffn_up.weight") && R > 0 && R % 2 == 0) {
+        snprintf(names[0], SK_NAME_MAX, "blk.%d.ffn_gate.weight", l); rows[0] = R / 2;
+        snprintf(names[1], SK_NAME_MAX, "blk.%d.ffn_up.weight", l);   rows[1] = R / 2;
+        return 2;
+    }
+    return 0;
+}
+
 static int entries_from_gguf(sk_store *s, uint64_t fsize) {
     const sk_gguf *g = s->g;
-    s->e = (sk_entry *)calloc(g->n_t ? (size_t)g->n_t : 1, sizeof *s->e);
+    int64_t total = 0;
+    char pn[3][SK_NAME_MAX]; int64_t pr[3];
+    for (int64_t i = 0; i < g->n_t; i++) {
+        int np = split_parts(s, &g->t[i], pn, pr);
+        total += np ? np : is_stacked_experts(&g->t[i]) ? g->t[i].dims[2] : 1;
+    }
+    s->e = (sk_entry *)calloc(total ? (size_t)total : 1, sizeof *s->e);
     if (!s->e) return -1;
-    s->cap = (int)g->n_t;
+    s->cap = (int)total;
     for (int64_t i = 0; i < g->n_t; i++) {
         const sk_gguf_tensor *gt = &g->t[i];
-        sk_entry *e = &s->e[s->n++];
-        snprintf(e->name, sizeof e->name, "%s", gt->name);
-        e->ndim = gt->ndim;
-        e->numel = 1;
-        for (int d = 0; d < gt->ndim; d++) {          /* ggml: dims[0] = الأعمدة؛ إحنا rows x cols */
-            e->shape[d] = gt->dims[gt->ndim - 1 - d];
-            if (e->numel > ((int64_t)1 << 50) / gt->dims[d]) return -1;
-            e->numel *= gt->dims[d];
-        }
-        e->off = gt->off;
-        sk_dtype dt;
-        if (ggml_to_dt(gt->ggml_type, &dt)) { e->fdt = FD_BAD; continue; }
-        size_t rb = sk_row_bytes(dt, gt->dims[0]);
-        if (!rb) return -1;                            /* الأعمدة مش مضاعف البلوك: الملف تالف */
-        e->nbytes = (uint64_t)rb * (uint64_t)(e->numel / gt->dims[0]);
-        if (g->data_off + e->off < g->data_off || g->data_off + e->off + e->nbytes > fsize) return -1;
-        e->dt = dt; e->mem = e->nbytes; e->fdt = FD_RAW;
-        if (dt == SK_DT_F32) e->fdt = FD_F32;
-        else if ((dt == SK_DT_F16 || dt == SK_DT_BF16) && gt->ndim == 1) {
-            /* نورمز وbiases: بتتستخدم كـ float مباشرة، فنحوّلها وقت التحميل */
-            e->fdt = (dt == SK_DT_F16) ? FD_F16 : FD_BF16;
-            e->dt = SK_DT_F32; e->mem = (uint64_t)e->numel * 4;
+        int np = split_parts(s, gt, pn, pr);
+        int stacked = !np && is_stacked_experts(&g->t[i]);
+        int64_t copies = np ? np : stacked ? gt->dims[2] : 1;
+        int nd_eff = stacked ? 2 : gt->ndim;
+        int64_t rowoff = 0;
+        for (int64_t cp = 0; cp < copies; cp++) {
+            sk_entry *e = &s->e[s->n++];
+            if (stacked && strlen(gt->name) + 8 >= sizeof e->name) return -1;
+            if (np) snprintf(e->name, sizeof e->name, "%s", pn[cp]);
+            else if (stacked) snprintf(e->name, sizeof e->name, "%.*s#%d", (int)(sizeof e->name - 12), gt->name, (int)cp);
+            else snprintf(e->name, sizeof e->name, "%s", gt->name);
+            e->ndim = nd_eff;
+            e->numel = 1;
+            for (int d = 0; d < nd_eff; d++) {          /* ggml: dims[0] = الأعمدة؛ إحنا rows x cols */
+                e->shape[d] = gt->dims[nd_eff - 1 - d];
+                if (e->numel > ((int64_t)1 << 50) / gt->dims[d]) return -1;
+                e->numel *= gt->dims[d];
+            }
+            if (np) { e->shape[0] = pr[cp]; e->numel = pr[cp] * gt->dims[0]; }
+            if (gt->ndim == 2 && gt->dims[1] == 1 && strstr(gt->name, "ffn_gate_inp_shexp")) {   /* المحوّل الرسمي بيكتبه [dim,1] — llama.cpp بيعتبره متجه */
+                e->ndim = 1; e->shape[0] = gt->dims[0]; e->shape[1] = 0;
+            }
+            e->off = gt->off;
+            sk_dtype dt;
+            if (ggml_to_dt(gt->ggml_type, &dt)) { e->fdt = FD_BAD; continue; }
+            size_t rb = sk_row_bytes(dt, gt->dims[0]);
+            if (!rb) return -1;                            /* الأعمدة مش مضاعف البلوك: الملف تالف */
+            e->nbytes = (uint64_t)rb * (uint64_t)(e->numel / gt->dims[0]);
+            if (np) {
+                e->off = gt->off + (uint64_t)rowoff * rb;
+                rowoff += pr[cp];
+            } else if (stacked) {
+                if ((uint64_t)cp > UINT64_MAX / e->nbytes) return -1;
+                e->off = gt->off + (uint64_t)cp * e->nbytes;
+            }
+            if (g->data_off + e->off < g->data_off || g->data_off + e->off + e->nbytes > fsize) return -1;
+            e->dt = dt; e->mem = e->nbytes; e->fdt = FD_RAW;
+            if (dt == SK_DT_F32) e->fdt = FD_F32;
+            else if ((dt == SK_DT_F16 || dt == SK_DT_BF16) && gt->ndim == 1) {
+                /* نورمز وbiases: بتتستخدم كـ float مباشرة، فنحوّلها وقت التحميل */
+                e->fdt = (dt == SK_DT_F16) ? FD_F16 : FD_BF16;
+                e->dt = SK_DT_F32; e->mem = (uint64_t)e->numel * 4;
+            }
         }
     }
     return 0;
+}
+
+static void map_file(sk_store *s, size_t fsz) {
+    const char *no = getenv("SAKMT_NO_MMAP");
+    if (s->cfg.no_mmap || (no && *no && *no != '0') || fsz == 0) return;
+    void *m = mmap(NULL, fsz, PROT_READ, MAP_PRIVATE, s->fd, 0);
+    if (m == MAP_FAILED) return;                 /* بنكمّل بالقراءة العادية */
+    s->map = (unsigned char *)m; s->map_len = fsz;
 }
 
 sk_store *sk_store_open_ex(const char *path, const sk_store_cfg *cfg, char *err, size_t errcap) {
@@ -382,6 +487,7 @@ sk_store *sk_store_open_ex(const char *path, const sk_store_cfg *cfg, char *err,
         if (!s->g || sk_gguf_load(s->fd, (uint64_t)fsz, s->g, s->err, sizeof s->err)) { free(s->g); s->g = NULL; goto fail; }
         s->base = s->g->data_off;
         if (entries_from_gguf(s, (uint64_t)fsz) || build_index(s)) goto fail;
+        map_file(s, (size_t)fsz);
         return s;
     }
     for (int i = 0; i < 8; i++) hl |= (uint64_t)lb[i] << (8 * i);
@@ -396,6 +502,7 @@ sk_store *sk_store_open_ex(const char *path, const sk_store_cfg *cfg, char *err,
     for (int i = 0; i < s->n; i++)
         if (s->base + s->e[i].off + s->e[i].nbytes > (uint64_t)fsz) goto fail;
     if (build_index(s)) goto fail;
+    map_file(s, (size_t)fsz);
     return s;
 fail:
     if (err && errcap) snprintf(err, errcap, "%s", s->err[0] ? s->err : "cannot open or parse file");
@@ -407,7 +514,15 @@ sk_store *sk_store_open(const char *path, const sk_store_cfg *cfg) { return sk_s
 
 void sk_store_close(sk_store *s) {
     if (!s) return;
-    for (int i = 0; i < s->n; i++) free(s->e[i].data);
+    for (int i = 0; i < s->n; i++) {
+        if (s->e[i].data && s->cfg.backend && s->cfg.backend->evict) {
+            sk_tensor t; memset(&t, 0, sizeof t);
+            t.data = s->e[i].data; t.tier = SK_TIER_RAM; t.dtype = s->e[i].dt; t.nbytes = (size_t)s->e[i].nbytes;
+            s->cfg.backend->evict(&t);
+        }
+        if (!s->e[i].mapped) free(s->e[i].data);
+    }
+    if (s->map) munmap(s->map, s->map_len);
     free(s->e); free(s->idx);
     if (s->g) { sk_gguf_free(s->g); free(s->g); }
     if (s->fd >= 0) close(s->fd);

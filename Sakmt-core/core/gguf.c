@@ -171,7 +171,9 @@ int sk_gguf_load(int fd, uint64_t fsize, sk_gguf *g, char *err, size_t errcap) {
     const sk_gguf_kv *a = sk_gguf_find(g, "general.alignment");
     if (a && a->type != GK_STR && a->type != GK_ARR && a->u > 0 && a->u <= (1u << 20) && (a->u & (a->u - 1)) == 0) align = a->u;
     g->data_off = (r->pos + align - 1) / align * align;
-    if (g->data_off > fsize) { seterr(err, errcap, "file ends before tensor data"); goto fail; }
+    /* ملف vocab-only (من غير tensors) بينتهي عند آخر metadata فعلاً، فالمحاذاة ممكن تعدّي حجم الملف.
+     * حدود كل tensor بتتفحص لوحدها في الـ store. */
+    if (nt > 0 && g->data_off > fsize) { seterr(err, errcap, "file ends before tensor data"); goto fail; }
     free(r);
     return 0;
 fail:

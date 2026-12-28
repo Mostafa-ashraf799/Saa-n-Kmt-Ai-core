@@ -531,3 +531,4 @@ static const sk_backend CPU_REF = {
 };
 
 void sk_register_cpu_ref(void) { sk_register_backend(&CPU_REF); }
+const sk_backend *sk_cpu_ref_backend(void) { return &CPU_REF; }

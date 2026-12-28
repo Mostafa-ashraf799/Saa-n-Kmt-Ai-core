@@ -22,6 +22,7 @@ typedef struct {
     const sk_backend *backend;
     sk_trace_fn trace;
     void  *trace_user;
+    int    no_mmap;             /* 1: اقرأ الأوزان بـ pread في الرامات بدل mmap (برضه SAKMT_NO_MMAP=1) */
 } sk_store_cfg;
 
 typedef struct {
@@ -38,7 +39,10 @@ int       sk_store_get(sk_store *s, const char *name, sk_tensor *out);
 int       sk_store_count(const sk_store *s);
 sk_store_stats sk_store_get_stats(const sk_store *s);
 
-/* GGUF: الأوزان بتفضل مكمّلة في الرامات (nbytes = حجمها المكمّم) وtensor.dtype بيقول النوع.
+/* mmap: أوزان GGUF (والـ F32 المحاذية) بتتقري بدون نسخ من page cache بتاع الـ OS؛ ميزانية الرامات بتفضل
+ * بتتحسب بحجم الـ tensor، و"الإخلاء" = madvise(DONTNEED) فالـ RSS الفعلي بيفضل في حدود الميزانية.
+ * الناتج مطابق بايت بايت لمسار pread.
+ * GGUF: الأوزان بتفضل مكمّلة في الرامات (nbytes = حجمها المكمّم) وtensor.dtype بيقول النوع.
  * شكل الـ tensor = rows x cols (معكوس ترتيب ggml). ميزانية الرامات بالحجم الفعلي. */
 int         sk_store_is_gguf(const sk_store *s);
 int         sk_store_has(sk_store *s, const char *name);
